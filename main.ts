@@ -1,4 +1,4 @@
-// Nonogram solver v3 for make.fun nonogram-solver-01-run-20261202.
+// Nonogram solver v4 for make.fun nonogram-solver-01-run-20261202.
 // Node 22, standard library only, deterministic (budgets counted in
 // search nodes / iterations / moves, never in wall-clock time).
 //
@@ -9,11 +9,13 @@
 //
 // Big puzzles (max dim > 55): the SA flow never solves these, so they take
 // a different path: heavily damped divide-and-concur (difference map,
-// beta 0.1) and, when the row projection is close to a solution (column
-// min-flip cost <= 30), simulated annealing seeded from that projection
-// (two move strategies, several seeds). D&C alone solves ~40% of bigs;
-// the hybrid SA closes the near-misses (cost ~6). Far misses (cost ~300)
-// are left unsolved.
+// beta 0.1), then an exact coordinate-descent finisher on the row
+// projection (closes near-misses in ~10 ms where SA needed 1-4 s). When
+// the finisher cost is still low (<= 30), the v3 SA attempts, an exact
+// pair-row move, a plain-SA retry from the finisher grid, and one 6000-iter
+// D&C restart are tried in turn. Far misses (cost ~300) are left unsolved.
+// (v3 proven: practice 900,000, fresh mean 825,000; v4 targets fresh-B i007
+// and fresh-D i008, the two measured closable near-misses.)
 //
 // One program answers a whole set of 10 puzzles in one run: it reads
 // /input/<id>/puzzle.txt and writes /output/<id>/solution.txt
@@ -1246,6 +1248,317 @@ function dcSolve(puz, grid, ps, iters, restarts, trace, opts) {
   return { solved: false, soft: x, colProj: y, rowProj: w };
 }
 
+// ---------------------------------------------------------------- v4: exact finishers
+// v4 adds two exact, deterministic finishers for the big-puzzle path, plus
+// a fix for a real bug in v3MinFlip (see below).
+//
+// 1. Coordinate descent (bestRowPlacement + v4CoordDescent): given a grid
+// whose rows are all valid placements, each row is replaced by the exact
+// placement minimizing the total column min-flip cost (a per-row DP over
+// the column costs, which are exact via saFlipCost). Sweeps repeat until
+// no row improves or cost hits 0. This closes Type-A near-misses (cost
+// ~6) in ~10 ms, where the SA attempts needed 1-4 s and sometimes failed.
+// Verified: bestRowPlacement matches brute force on 3000 random trials.
+//
+// 2. Pair-row joint best response (v4PairBestResponse): the exact joint
+// optimum of two rows at once (a product DP over both rows' block states),
+// for local optima no single-row move can leave. Verified against brute
+// force on 400 random trials.
+//
+// 3. v3MinFlip BUG FIX: when a block starts at position 0 (s0 === 0) the
+// old code used base = 0, i.e. it placed the earlier blocks for free.
+// The correct base is prev[0] (0 only when no earlier block exists, INF
+// otherwise). The old code underestimated the column min-flip cost, so
+// the wCost gate admitted puzzles it should not have. v3MinFlip is only
+// used for the gate, so no solved puzzle is affected.
+
+// Exact best-response for one row: given per-column costs of this cell
+// being 0 (cost0[x]) or 1 (cost1[x]), find the valid placement of the row
+// clue minimizing the sum of chosen costs. `forced` (optional Int8Array
+// with -1 = free, 0/1 = cell forced) forbids placements that disagree.
+// Returns {placement, total}.
+function v4BestRowPlacement(cost0, cost1, clue, W, forced) {
+  const k = clue.length;
+  const INF = 1e9;
+  const W1 = W + 1;
+  const dp = new Float64Array((k + 1) * W1).fill(INF);
+  const ch = new Int8Array((k + 1) * W1).fill(0);
+  const pref0 = new Float64Array(W1);
+  for (let i = 0; i < W; i++) pref0[i + 1] = pref0[i] + (forced && forced[i] === 1 ? INF : cost0[i]);
+  dp[0] = 0;
+  for (let i = 1; i <= W; i++) dp[i] = pref0[i];
+  for (let j = 1; j <= k; j++) {
+    const L = clue[j - 1];
+    const row = j * W1;
+    const prev = (j - 1) * W1;
+    for (let i = 1; i <= W; i++) {
+      let best = dp[row + i - 1] + (forced && forced[i - 1] === 1 ? INF : cost0[i - 1]);
+      let isBlock = 0;
+      if (i >= L) {
+        let base, sep = 0;
+        if (i - L === 0) base = dp[prev];
+        else if (i - L - 1 >= 0) { base = dp[prev + i - L - 1]; sep = (forced && forced[i - L - 1] === 1 ? INF : cost0[i - L - 1]); }
+        else base = INF;
+        if (Number.isFinite(base) && base < INF) {
+          let fill = 0, ok = true;
+          for (let t = i - L; t < i; t++) {
+            if (forced && forced[t] === 0) { ok = false; break; }
+            fill += cost1[t];
+          }
+          if (ok) {
+            const c = base + sep + fill;
+            if (c < best) { best = c; isBlock = 1; }
+          }
+        }
+      }
+      dp[row + i] = best;
+      ch[row + i] = isBlock;
+    }
+  }
+  const total = dp[k * W1 + W];
+  const placement = new Uint8Array(W);
+  let i = W, j = k;
+  while (i > 0) {
+    if (j > 0 && ch[j * W1 + i] === 1) {
+      const L = clue[j - 1];
+      for (let t = i - L; t < i; t++) placement[t] = 1;
+      i -= L;
+      if (i > 0) i -= 1;
+      j -= 1;
+    } else {
+      i -= 1;
+    }
+  }
+  return { placement, total };
+}
+
+// Coordinate descent over rows. grid is an array of Uint8Array rows (0/1);
+// every row must already be a valid placement (unless forced cells are
+// given, in which case the first sweep repairs rows to respect them).
+// `forcedRows` (optional): array indexed by y of Int8Array(W), -1 = free,
+// 0/1 = cell forced. Mutates grid in place. Returns {cost, sweeps}.
+function v4CoordDescent(puzzle, grid, maxSweeps, forcedRows) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const colData = [];
+  let total = 0;
+  for (let x = 0; x < W; x++) {
+    const s = new Uint8Array(H);
+    for (let y = 0; y < H; y++) s[y] = grid[y][x];
+    const cd = saMakeColData(s, cols[x]);
+    colData.push(cd);
+    total += cd.cost;
+  }
+  const c0 = new Float64Array(W), c1 = new Float64Array(W);
+  let sweeps = 0;
+  for (let sw = 0; sw < (maxSweeps ?? 20); sw++) {
+    sweeps = sw + 1;
+    let improved = false;
+    for (let y = 0; y < H; y++) {
+      let curRowCost = 0;
+      for (let x = 0; x < W; x++) {
+        const cd = colData[x];
+        if (grid[y][x] === 1) { c1[x] = cd.cost; c0[x] = saFlipCost(cd, y); curRowCost += c1[x]; }
+        else { c0[x] = cd.cost; c1[x] = saFlipCost(cd, y); curRowCost += c0[x]; }
+      }
+      const forced = forcedRows ? forcedRows[y] : undefined;
+      const { placement, total: best } = v4BestRowPlacement(c0, c1, rows[y], W, forced);
+      if (!Number.isFinite(best)) continue;
+      let violates = false;
+      if (forced) {
+        for (let x = 0; x < W; x++) if (forced[x] >= 0 && forced[x] !== grid[y][x]) { violates = true; break; }
+      }
+      if (violates || best < curRowCost - 1e-9) {
+        const changed = [];
+        for (let x = 0; x < W; x++) if (placement[x] !== grid[y][x]) changed.push(x);
+        for (const x of changed) colData[x].s[y] = placement[x];
+        grid[y] = placement;
+        for (const x of changed) colData[x] = saMakeColData(colData[x].s, cols[x]);
+        total += best - curRowCost;
+        improved = true;
+      }
+    }
+    if (!improved || total === 0) break;
+  }
+  let finalCost = 0;
+  for (let x = 0; x < W; x++) {
+    const s = new Uint8Array(H);
+    for (let y = 0; y < H; y++) s[y] = grid[y][x];
+    finalCost += saMakeColData(s, cols[x]).cost;
+  }
+  return { cost: finalCost, sweeps };
+}
+
+// Total column min-flip cost of a row-valid grid (exact).
+function v4GridCost(puzzle, grid) {
+  const { width: W, height: H, cols } = puzzle;
+  let total = 0;
+  for (let x = 0; x < W; x++) {
+    const s = new Uint8Array(H);
+    for (let y = 0; y < H; y++) s[y] = grid[y][x];
+    total += saMakeColData(s, cols[x]).cost;
+  }
+  return total;
+}
+
+// Convert a v3SaAttempt result (Int8Array FILLED/EMPTY) to Uint8Array rows.
+function v4SaGridToRows(r, W, H) {
+  const grid = [];
+  for (let y = 0; y < H; y++) {
+    const row = new Uint8Array(W);
+    for (let x = 0; x < W; x++) row[x] = r.grid[y * W + x] === FILLED ? 1 : 0;
+    grid.push(row);
+  }
+  return grid;
+}
+
+// Convert Uint8Array rows to the Int8Array FILLED/EMPTY grid main.ts uses.
+function v4RowsToGrid(rows, W, H) {
+  const grid = new Int8Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) grid[y * W + x] = rows[y][x] === 1 ? FILLED : EMPTY;
+  return grid;
+}
+
+// Pair-row joint best response: the exact joint optimum of rows y1 and y2
+// (a product DP over both rows' block states), minimizing the total column
+// min-flip cost. Returns {p1, p2, total} or null. Does not mutate grid.
+function v4PairBestResponse(puzzle, grid, y1, y2) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const clue1 = rows[y1], clue2 = rows[y2];
+  const k1 = clue1.length, k2 = clue2.length;
+  const m1 = k1 ? Math.max(...clue1) : 0;
+  const m2 = k2 ? Math.max(...clue2) : 0;
+  const S1 = (k1 + 1) * (m1 + 1), S2 = (k2 + 1) * (m2 + 1);
+  const nS = S1 * S2;
+  const sid = (j1, r1, j2, r2) => ((j1 * (m1 + 1) + r1) * S2 + j2 * (m2 + 1) + r2);
+  const g00 = new Float64Array(W), g01 = new Float64Array(W);
+  const g10 = new Float64Array(W), g11 = new Float64Array(W);
+  for (let x = 0; x < W; x++) {
+    const s = new Uint8Array(H);
+    for (let y = 0; y < H; y++) s[y] = grid[y][x];
+    const cd = saMakeColData(s, cols[x]);
+    const a0 = grid[y1][x], b0 = grid[y2][x];
+    const both = new Uint8Array(s);
+    both[y1] = 1 - a0; both[y2] = 1 - b0;
+    const cBoth = saMakeColData(both, cols[x]).cost;
+    const cA = saFlipCost(cd, y1), cB = saFlipCost(cd, y2), c0 = cd.cost;
+    const tab = (a, b) =>
+      a === a0 && b === b0 ? c0 :
+      a !== a0 && b === b0 ? cA :
+      a === a0 && b !== b0 ? cB : cBoth;
+    g00[x] = tab(0, 0); g01[x] = tab(0, 1); g10[x] = tab(1, 0); g11[x] = tab(1, 1);
+  }
+  const G = [g00, g01, g10, g11];
+  function trans(j, r, v, clue) {
+    const k = clue.length;
+    if (r === 0) {
+      if (v === 0) return [j, 0];
+      return j < k ? [j, 1] : null;
+    }
+    if (v === 1) return r < clue[j] ? [j, r + 1] : null;
+    return r === clue[j] ? [j + 1, 0] : null;
+  }
+  function decode(st) {
+    const B = st % S2, A = (st / S2) | 0;
+    return [(A / (m1 + 1)) | 0, A % (m1 + 1), (B / (m2 + 1)) | 0, B % (m2 + 1)];
+  }
+  const INF = 1e9;
+  const layers = [];
+  let prev = new Float64Array(nS).fill(INF);
+  prev[sid(0, 0, 0, 0)] = 0;
+  layers.push(prev);
+  let active = [sid(0, 0, 0, 0)];
+  for (let x = 0; x < W; x++) {
+    const cur = new Float64Array(nS).fill(INF);
+    const nextActive = [];
+    const seen = new Uint8Array(nS);
+    for (const st of active) {
+      const base = prev[st];
+      if (!Number.isFinite(base)) continue;
+      const [j1, r1, j2, r2] = decode(st);
+      for (let a = 0; a <= 1; a++) {
+        const t1 = trans(j1, r1, a, clue1);
+        if (!t1) continue;
+        for (let b = 0; b <= 1; b++) {
+          const t2 = trans(j2, r2, b, clue2);
+          if (!t2) continue;
+          const ns = sid(t1[0], t1[1], t2[0], t2[1]);
+          const c = base + G[a * 2 + b][x];
+          if (c < cur[ns]) {
+            cur[ns] = c;
+            if (!seen[ns]) { seen[ns] = 1; nextActive.push(ns); }
+          }
+        }
+      }
+    }
+    layers.push(cur);
+    prev = cur;
+    active = nextActive;
+    if (active.length === 0) return null;
+  }
+  let best = INF, bestSt = -1;
+  for (const st of active) {
+    const [j1, r1, j2, r2] = decode(st);
+    const ok1 = (j1 === k1 && r1 === 0) || (k1 > 0 && j1 === k1 - 1 && r1 === clue1[k1 - 1]);
+    const ok2 = (j2 === k2 && r2 === 0) || (k2 > 0 && j2 === k2 - 1 && r2 === clue2[k2 - 1]);
+    if (ok1 && ok2 && prev[st] < best) { best = prev[st]; bestSt = st; }
+  }
+  if (bestSt < 0) return null;
+  const p1 = new Uint8Array(W), p2 = new Uint8Array(W);
+  let st = bestSt;
+  for (let x = W; x > 0; x--) {
+    const layer = layers[x], prevLayer = layers[x - 1];
+    const [j1, r1, j2, r2] = decode(st);
+    let found = false;
+    for (let a = 0; a <= 1 && !found; a++) {
+      for (let b = 0; b <= 1 && !found; b++) {
+        for (let pj1 = 0; pj1 <= k1 && !found; pj1++) {
+          for (let pr1 = 0; pr1 <= m1 && !found; pr1++) {
+            const t1 = trans(pj1, pr1, a, clue1);
+            if (!t1 || t1[0] !== j1 || t1[1] !== r1) continue;
+            for (let pj2 = 0; pj2 <= k2 && !found; pj2++) {
+              for (let pr2 = 0; pr2 <= m2 && !found; pr2++) {
+                const t2 = trans(pj2, pr2, b, clue2);
+                if (!t2 || t2[0] !== j2 || t2[1] !== r2) continue;
+                const pst = sid(pj1, pr1, pj2, pr2);
+                if (Math.abs(prevLayer[pst] + G[a * 2 + b][x - 1] - layer[st]) < 1e-9) {
+                  p1[x - 1] = a; p2[x - 1] = b;
+                  st = pst; found = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!found) return null;
+  }
+  return { p1, p2, total: best };
+}
+
+// v4: run a SINGLE D&C restart (index r) for `iters` iterations, mirroring
+// dcSolve's loop body exactly (same seed formula, same update). Used for the
+// escalation (restart 1 at 6000 iters). Main.ts scope: projectCols,
+// projectRows, countBadRows, countBadCols, mulberry32, FILLED, EMPTY.
+function v4DcOneRestart(puz, grid, ps, iters, r, beta, spread) {
+  const { W, H } = puz;
+  const N = W * H;
+  const x = new Float64Array(N), y = new Float64Array(N), w = new Float64Array(N), z = new Float64Array(N);
+  const rng = mulberry32((W * 73856093) ^ (H * 19349663) ^ ((r + 1) * 83492791));
+  for (let i = 0; i < N; i++) {
+    const g = grid[i];
+    x[i] = g === FILLED ? 1 : g === EMPTY ? 0 : 0.5 + (rng() - 0.5) * spread;
+  }
+  for (let it = 0; it < iters; it++) {
+    projectCols(puz, x, y, ps);
+    if (countBadRows(puz, y) === 0) return { solved: true, grid: y };
+    for (let i = 0; i < N; i++) z[i] = 2 * y[i] - x[i];
+    projectRows(puz, z, w, ps);
+    if (countBadCols(puz, w) === 0) return { solved: true, grid: w };
+    for (let i = 0; i < N; i++) x[i] += beta * (w[i] - y[i]);
+  }
+  return { solved: false, rowProj: w };
+}
+
 // ---------------------------------------------------------------- v3: big-puzzle path
 // Big puzzles (max dim > 55) are cracked by divide-and-concur (difference
 // map, beta 0.1) followed, when the row projection is close to a solution,
@@ -1257,6 +1570,10 @@ const V3_DC_ITERS = 3000;
 const V3_DC_RESTARTS = 2;
 const V3_SA_COST_MAX = 30; // run the hybrid SA only if w's column cost is this low
 const V3_SA_MOVES = 20000;
+const V4_NEAR_MAX = 30; // finisher-cost gate for the expensive near-miss attempts
+const V4_PAIR_MAX = 6; // pair-DP only when very close
+const V4_PAIR_ROWS = 6; // cap on candidate rows for the pair-DP
+const V4_ESC_ITERS = 6000; // escalation D&C iterations (one restart only)
 
 // Exact min flips to make binary array s satisfy clue blocks.
 function v3MinFlip(s, clue) {
@@ -1277,7 +1594,7 @@ function v3MinFlip(s, clue) {
       const s0 = i - len;
       if (s0 >= 0) {
         let base;
-        if (s0 === 0) base = 0;
+        if (s0 === 0) base = prev[0]; // v4 fix: was 0 (placed earlier blocks for free)
         else base = prev[s0 - 1] + (s[s0 - 1] === 1 ? 1 : 0);
         best = Math.min(best, base + flipsToOne(s0, i));
       }
@@ -1455,6 +1772,10 @@ function v3SaAttempt(puzzle, w, soft, seed, strategy, moves, T0, T1) {
 }
 
 // Big-puzzle solver: line solve, D&C, then the hybrid SA when close.
+// Big-puzzle solver v4: line solve, D&C (3000 x 2), then the exact
+// coordinate-descent finisher on the row projection. Near-misses
+// (finisher cost <= 30) get the v3 SA attempts, the pair-DP move, a plain-SA
+// retry from the finisher grid (S1), and one 6000-iter D&C restart.
 function solvePuzzleBig(puzzle) {
   const { width: W, height: H, rows, cols } = puzzle;
   const dcPuz = { W, H, rows, cols };
@@ -1471,17 +1792,20 @@ function solvePuzzleBig(puzzle) {
     for (let i = 0; i < W * H; i++) out[i] = dc.grid[i] === 1 ? FILLED : EMPTY;
     return { grid: out, solved: true };
   }
-  let wCost = 0;
-  for (let x = 0; x < W; x++) {
-    const col = new Uint8Array(H);
-    for (let y = 0; y < H; y++) col[y] = dc.rowProj[y * W + x];
-    wCost += v3MinFlip(col, cols[x]);
+  // v4: exact coordinate-descent finisher on the row projection (closes
+  // Type-A near-misses in ~10 ms; the SA attempts needed 1-4 s for the same).
+  const rows0 = [];
+  for (let y = 0; y < H; y++) {
+    const r = new Uint8Array(W);
+    for (let x = 0; x < W; x++) r[x] = dc.rowProj[y * W + x];
+    rows0.push(r);
   }
-  if (DEBUG) console.error(`big ${W}x${H} dc unsolved wCost=${wCost}`);
-  if (wCost <= V3_SA_COST_MAX) {
-    // Two attempts: the plain and steep strategies with the primary seed.
-    // (Both known Type-A solves came from these two; extra seeds never
-    // solved anything in testing, and each attempt costs 1-4 s.)
+  let bestRows = rows0;
+  let bestCost = v4CoordDescent(puzzle, bestRows, 20).cost;
+  if (DEBUG) console.error(`big ${W}x${H} dc unsolved finisher=${bestCost}`);
+  if (bestCost === 0) return { grid: v4RowsToGrid(bestRows, W, H), solved: true };
+  if (bestCost <= V4_NEAR_MAX) {
+    // (a) The v3 SA attempts from the projection (proven Type-A solves).
     const attempts = [
       { strategy: 'plain', seed: 12345, T0: 0.5, T1: 0.01 },
       { strategy: 'steep', seed: 12345, T0: 0.2, T1: 0.005 },
@@ -1490,6 +1814,70 @@ function solvePuzzleBig(puzzle) {
       const r = v3SaAttempt(puzzle, dc.rowProj, dc.soft, a.seed, a.strategy, V3_SA_MOVES, a.T0, a.T1);
       if (DEBUG) console.error(`  sa ${a.strategy}/${a.seed}: cost=${r.cost}`);
       if (r.cost === 0) return { grid: r.grid, solved: true };
+      const g = v4SaGridToRows(r, W, H);
+      const f = v4CoordDescent(puzzle, g, 20);
+      if (f.cost === 0) return { grid: v4RowsToGrid(g, W, H), solved: true };
+      if (f.cost < bestCost) { bestCost = f.cost; bestRows = g; }
+    }
+    // (b) Exact pair-row moves on the candidate rows, when very close.
+    // Candidate rows: rows where flipping a single cell in some bad column
+    // would reduce that column's cost. Moves are applied to a copy and
+    // adopted only if the exact cost improves (descent re-settles).
+    if (bestCost <= V4_PAIR_MAX) {
+      const cand = new Set();
+      for (let x = 0; x < W; x++) {
+        const s = new Uint8Array(H);
+        for (let y = 0; y < H; y++) s[y] = bestRows[y][x];
+        const cd = saMakeColData(s, cols[x]);
+        if (cd.cost === 0) continue;
+        for (let y = 0; y < H; y++) if (saFlipCost(cd, y) < cd.cost) cand.add(y);
+      }
+      const candArr = [...cand].slice(0, V4_PAIR_ROWS);
+      for (let i = 0; i < candArr.length && bestCost > 0; i++) {
+        for (let j = i + 1; j < candArr.length && bestCost > 0; j++) {
+          const r = v4PairBestResponse(puzzle, bestRows, candArr[i], candArr[j]);
+          if (!r || r.total >= bestCost) continue;
+          const g = bestRows.map(row => new Uint8Array(row));
+          g[candArr[i]] = r.p1; g[candArr[j]] = r.p2;
+          const f = v4CoordDescent(puzzle, g, 20);
+          if (f.cost === 0) return { grid: v4RowsToGrid(g, W, H), solved: true };
+          if (f.cost < bestCost) { bestCost = f.cost; bestRows = g; }
+        }
+      }
+    }
+    // (c) S1: plain SA (T0=0.2) seeded from the best finisher grid, finisher
+    // after each attempt. Measured: the most consistent improver, closes
+    // fresh-B i007 (cost 2 -> 0) in ~100 ms.
+    for (const seed of [12345, 777]) {
+      const wFlat = new Float64Array(W * H);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) wFlat[y * W + x] = bestRows[y][x];
+      const r = v3SaAttempt(puzzle, wFlat, dc.soft, seed, 'plain', V3_SA_MOVES, 0.2, 0.005);
+      if (DEBUG) console.error(`  sa1 ${seed}: cost=${r.cost}`);
+      if (r.cost === 0) return { grid: r.grid, solved: true };
+      const g = v4SaGridToRows(r, W, H);
+      const f = v4CoordDescent(puzzle, g, 20);
+      if (f.cost === 0) return { grid: v4RowsToGrid(g, W, H), solved: true };
+      if (f.cost < bestCost) { bestCost = f.cost; bestRows = g; }
+    }
+    // (d) Escalation: one 6000-iter D&C restart (restart 1) + finisher.
+    // Measured: closes fresh-D i008 (6000-iter restart-1 projection has
+    // cost 4, finisher takes it to 0). Bounded to one restart (~6 s).
+    if (bestCost > 0) {
+      const dc2 = v4DcOneRestart(dcPuz, grid, ps, V4_ESC_ITERS, 1, 0.1, 0.2);
+      if (dc2.solved) {
+        const out = new Int8Array(W * H);
+        for (let i = 0; i < W * H; i++) out[i] = dc2.grid[i] === 1 ? FILLED : EMPTY;
+        return { grid: out, solved: true };
+      }
+      const g2 = [];
+      for (let y = 0; y < H; y++) {
+        const r2 = new Uint8Array(W);
+        for (let x = 0; x < W; x++) r2[x] = dc2.rowProj[y * W + x];
+        g2.push(r2);
+      }
+      const f2 = v4CoordDescent(puzzle, g2, 20);
+      if (f2.cost === 0) return { grid: v4RowsToGrid(g2, W, H), solved: true };
+      if (f2.cost < bestCost) { bestCost = f2.cost; bestRows = g2; }
     }
   }
   return { grid, solved: false };
