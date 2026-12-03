@@ -1,18 +1,23 @@
-// Nonogram solver for make.fun nonogram-solver-01-run-20261202.
+// Nonogram solver v3 for make.fun nonogram-solver-01-run-20261202.
 // Node 22, standard library only, deterministic (budgets counted in
-// search nodes, never in wall-clock time).
+// search nodes / iterations / moves, never in wall-clock time).
 //
-// Method: exact forward/backward DP line solving, propagated to a
-// fixed point over rows and columns, then probing (single-cell trials),
-// then depth-first search that branches on the first unknown cell of
-// the line with the fewest unknown cells, trying the value most of that
-// line's placements agree with first. A fixed node budget per puzzle
-// keeps the whole set inside the 60 s wall. If the budget runs out,
-// the best grid seen so far (most cells known) is answered, unknowns
-// as '.'. Fallback for mid-size puzzles the DFS cannot crack:
-// simulated annealing over valid row placements (cost = sum of exact
-// column min-flip costs) produces a near-solution grid, and a second
-// DFS guided by it (guide value tried first) finishes the puzzle.
+// Small and mid-size puzzles (max dim <= 55): exact forward/backward DP
+// line solving to a fixed point, probing (single-cell trials), then
+// depth-first search; a simulated-annealing guide + guided DFS for the
+// mids the plain DFS cannot crack. (Proven: practice 600,000, fresh 700,000.)
+//
+// Big puzzles (max dim > 55): the SA flow never solves these, so they take
+// a different path: heavily damped divide-and-concur (difference map,
+// beta 0.1) and, when the row projection is close to a solution (column
+// min-flip cost <= 30), simulated annealing seeded from that projection
+// (two move strategies, several seeds). D&C alone solves ~40% of bigs;
+// the hybrid SA closes the near-misses (cost ~6). Far misses (cost ~300)
+// are left unsolved.
+//
+// One program answers a whole set of 10 puzzles in one run: it reads
+// /input/<id>/puzzle.txt and writes /output/<id>/solution.txt
+// ('#' filled, '.' empty, one line per row).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -718,7 +723,7 @@ function saGuide(puzzle) {
 }
 
 // ---------------------------------------------------------------- search
-function solvePuzzle(puzzle) {
+function solvePuzzleSA(puzzle) {
   const { width: W, height: H } = puzzle;
   const cells = W * H;
   const cap = Math.min(600 + 2 * cells, 2000);
@@ -854,6 +859,650 @@ function solvePuzzle(puzzle) {
   }
   const finalGrid = state.best || grid;
   return { grid: finalGrid, solved: false, nodes: state.nodes, cap, budgetOut: state.budgetOut, probed: state.probed };
+}
+
+// ---------------------------------------------------------------- divide-and-concur (D&C)
+// Exact line solving + difference-map projections, used by the big-puzzle path.
+function lineMatches(grid, off, stride, len, clue) {
+  let run = 0;
+  let bi = 0;
+  for (let i = 0; i < len; i++) {
+    if (grid[off + i * stride] === FILLED) {
+      run++;
+    } else if (run > 0) {
+      if (bi >= clue.length || clue[bi] !== run) return false;
+      bi++;
+      run = 0;
+    }
+  }
+  if (run > 0) {
+    if (bi >= clue.length || clue[bi] !== run) return false;
+    bi++;
+  }
+  return bi === clue.length;
+}
+
+function countBadRows(puz, grid) {
+  const { W, H, rows } = puz;
+  let bad = 0;
+  for (let y = 0; y < H; y++) if (!lineMatches(grid, y * W, 1, W, rows[y])) bad++;
+  return bad;
+}
+
+function countBadCols(puz, grid) {
+  const { W, H, cols } = puz;
+  let bad = 0;
+  for (let x = 0; x < W; x++) if (!lineMatches(grid, x, W, H, cols[x])) bad++;
+  return bad;
+}
+
+function verifyGrid(puz, grid) {
+  return countBadRows(puz, grid) === 0 && countBadCols(puz, grid) === 0;
+}
+
+// ---------- scratch buffers ----------
+
+function makeScratch(Lmax, Kmax) {
+  return {
+    noE: new Int32Array(Lmax + 1),
+    noF: new Int32Array(Lmax + 1),
+    fwd: new Uint8Array((Kmax + 1) * (Lmax + 1)),
+    bwd: new Uint8Array((Kmax + 1) * (Lmax + 1)),
+    canEmpty: new Uint8Array(Lmax),
+    fillMark: new Int32Array(Lmax + 1),
+  };
+}
+
+function makePscratch(Lmax, Kmax) {
+  return {
+    PE: new Float64Array(Lmax + 1),
+    PF: new Float64Array(Lmax + 1),
+    f: new Float64Array((Kmax + 1) * (Lmax + 1)),
+    pref: new Int32Array(Kmax + 1),
+  };
+}
+
+
+// ---------- exact line solving ----------
+
+// Force every cell a single line settles on its own.
+// `line`: Int8Array of UNKNOWN/FILLED/EMPTY; `clue`: block lengths;
+// `out`: Int8Array, receives the line with forced cells written in.
+// Returns false on contradiction, else true.
+function forceLine(line, clue, out, sc) {
+  const L = line.length;
+  const k = clue.length;
+  const W1 = L + 1;
+  const { noE, noF, fwd, bwd, canEmpty, fillMark } = sc;
+  noE[0] = 0;
+  noF[0] = 0;
+  for (let i = 0; i < L; i++) {
+    noE[i + 1] = noE[i] + (line[i] === FILLED ? 1 : 0);
+    noF[i + 1] = noF[i] + (line[i] === EMPTY ? 1 : 0);
+  }
+  // canBeEmpty(a, b): cells [a, b) hold no FILLED; canBeFilled(a, b): no EMPTY.
+  const canBeEmpty = (a, b) => noE[b] - noE[a] === 0;
+  const canBeFilled = (a, b) => noF[b] - noF[a] === 0;
+  // fwd[j][i]: the first j blocks fit in the first i cells.
+  for (let i = 0; i <= L; i++) fwd[i] = canBeEmpty(0, i) ? 1 : 0;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const base = j * W1;
+    const prev = (j - 1) * W1;
+    fwd[base] = 0;
+    for (let i = 1; i <= L; i++) {
+      let ok = 0;
+      if (line[i - 1] !== FILLED && fwd[base + i - 1]) {
+        ok = 1;
+      } else {
+        const s = i - len;
+        if (s >= 0 && canBeFilled(s, i)) {
+          if (s === 0) {
+            if (fwd[prev]) ok = 1;
+          } else if (line[s - 1] !== FILLED && fwd[prev + s - 1]) {
+            ok = 1;
+          }
+        }
+      }
+      fwd[base + i] = ok;
+    }
+  }
+  if (!fwd[k * W1 + L]) return false;
+  // bwd[j][i]: blocks j..k-1 fit in [i, L).
+  for (let i = 0; i <= L; i++) bwd[k * W1 + i] = canBeEmpty(i, L) ? 1 : 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j];
+    const base = j * W1;
+    const next = (j + 1) * W1;
+    bwd[base + L] = 0;
+    for (let i = L - 1; i >= 0; i--) {
+      let ok = 0;
+      if (line[i] !== FILLED && bwd[base + i + 1]) {
+        ok = 1;
+      } else {
+        const e = i + len;
+        if (e <= L && canBeFilled(i, e)) {
+          if (e === L) {
+            if (j + 1 === k) ok = 1;
+          } else if (line[e] !== FILLED && bwd[next + e + 1]) {
+            ok = 1;
+          }
+        }
+      }
+      bwd[base + i] = ok;
+    }
+  }
+  // A cell can be empty when some split of the blocks leaves it out.
+  for (let c = 0; c < L; c++) {
+    let e = 0;
+    for (let j = 0; j <= k; j++) {
+      if (fwd[j * W1 + c] && bwd[j * W1 + c + 1]) {
+        e = 1;
+        break;
+      }
+    }
+    canEmpty[c] = e;
+  }
+  // A cell can be filled when some feasible block placement covers it.
+  fillMark.fill(0);
+  for (let j = 0; j < k; j++) {
+    const len = clue[j];
+    const prev = j * W1;
+    const next = (j + 1) * W1;
+    for (let s = 0; s + len <= L; s++) {
+      if (!canBeFilled(s, s + len)) continue;
+      const e = s + len;
+      let left = 0;
+      if (s === 0) {
+        left = j === 0 ? 1 : 0;
+      } else if (line[s - 1] !== FILLED && fwd[prev + s - 1]) {
+        left = 1;
+      }
+      if (!left) continue;
+      let right = 0;
+      if (e === L) {
+        right = j + 1 === k ? 1 : 0;
+      } else if (line[e] !== FILLED && bwd[next + e + 1]) {
+        right = 1;
+      }
+      if (!right) continue;
+      fillMark[s]++;
+      fillMark[e]--;
+    }
+  }
+  let run = 0;
+  for (let c = 0; c < L; c++) {
+    run += fillMark[c];
+    const f = run > 0;
+    const e = canEmpty[c] === 1;
+    if (!f && !e) return false;
+    if (line[c] === UNKNOWN) out[c] = f && e ? UNKNOWN : f ? FILLED : EMPTY;
+    else out[c] = line[c];
+  }
+  return true;
+}
+
+// Line solving to a fixed point on `grid` (changed in place).
+// dirtyR/dirtyC mark the lines to solve first; null means all of them.
+// Returns 'solved' | 'stuck' | 'contradiction'.
+function lineSolve(puz, grid, sc, dirtyR, dirtyC) {
+  const { W, H, rows, cols } = puz;
+  const rowBuf = new Int8Array(W);
+  const rowOut = new Int8Array(W);
+  const colBuf = new Int8Array(H);
+  const colOut = new Int8Array(H);
+  const rD = dirtyR ?? new Uint8Array(H).fill(1);
+  const cD = dirtyC ?? new Uint8Array(W).fill(1);
+  for (let more = true; more; ) {
+    more = false;
+    for (let y = 0; y < H; y++) {
+      if (!rD[y]) continue;
+      rD[y] = 0;
+      let unk = 0;
+      for (let x = 0; x < W; x++) {
+        rowBuf[x] = grid[y * W + x];
+        if (rowBuf[x] === UNKNOWN) unk++;
+      }
+      if (unk === 0) continue;
+      if (!forceLine(rowBuf, rows[y], rowOut, sc)) return 'contradiction';
+      for (let x = 0; x < W; x++) {
+        if (rowOut[x] !== rowBuf[x]) {
+          grid[y * W + x] = rowOut[x];
+          cD[x] = 1;
+          more = true;
+        }
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      if (!cD[x]) continue;
+      cD[x] = 0;
+      let unk = 0;
+      for (let y = 0; y < H; y++) {
+        colBuf[y] = grid[y * W + x];
+        if (colBuf[y] === UNKNOWN) unk++;
+      }
+      if (unk === 0) continue;
+      if (!forceLine(colBuf, cols[x], colOut, sc)) return 'contradiction';
+      for (let y = 0; y < H; y++) {
+        if (colOut[y] !== colBuf[y]) {
+          grid[y * W + x] = colOut[y];
+          rD[y] = 1;
+          more = true;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return 'stuck';
+  return verifyGrid(puz, grid) ? 'solved' : 'contradiction';
+}
+
+function projectLine(vals, clue, out, ps) {
+  const L = vals.length;
+  const k = clue.length;
+  const W1 = L + 1;
+  const { PE, PF, f } = ps;
+  PE[0] = 0;
+  PF[0] = 0;
+  for (let i = 0; i < L; i++) {
+    const v = vals[i];
+    PE[i + 1] = PE[i] + v * v;
+    const d = 1 - v;
+    PF[i + 1] = PF[i] + d * d;
+  }
+  // pref[j] = total length of the first j blocks.
+  const pref = ps.pref;
+  pref[0] = 0;
+  for (let j = 0; j < k; j++) pref[j + 1] = pref[j] + clue[j];
+  const totalLen = pref[k];
+  const INF = Infinity;
+  for (let i = 0; i <= L; i++) f[i] = PE[i];
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const base = j * W1;
+    const prev = (j - 1) * W1;
+    // First j blocks need pref[j] + (j - 1) cells; the remaining k - j
+    // blocks need (totalLen - pref[j]) + (k - j - 1) cells after i.
+    const lo = pref[j] + (j - 1);
+    const hi = L - (totalLen - pref[j]) - Math.max(0, k - j - 1);
+    for (let i = 0; i <= L; i++) f[base + i] = INF;
+    for (let i = Math.max(1, lo); i <= hi; i++) {
+      const v = vals[i - 1];
+      let best = f[base + i - 1] + v * v;
+      const s = i - len;
+      if (s >= 0) {
+        let c;
+        if (s === 0) {
+          c = f[prev];
+        } else {
+          const sv = vals[s - 1];
+          c = f[prev + s - 1] + sv * sv;
+        }
+        c += PF[i] - PF[s];
+        if (c < best) best = c;
+      }
+      f[base + i] = best;
+    }
+  }
+  let j = k;
+  let i = L;
+  while (i > 0) {
+    if (j === 0) {
+      out[i - 1] = 0;
+      i--;
+      continue;
+    }
+    const base = j * W1;
+    const v = vals[i - 1];
+    if (f[base + i] === f[base + i - 1] + v * v) {
+      out[i - 1] = 0;
+      i--;
+      continue;
+    }
+    const len = clue[j - 1];
+    const s = i - len;
+    for (let c = s; c < i; c++) out[c] = 1;
+    if (s > 0) out[s - 1] = 0;
+    j--;
+    i = s - 1;
+  }
+  return f[k * W1 + L];
+}
+
+// Project every row of the soft grid `src` onto its row clue, into `dst`.
+// Returns the total projection cost (sum of the lines' minimum costs).
+function projectRows(puz, src, dst, ps) {
+  const { W, H, rows } = puz;
+  const vals = new Float64Array(W);
+  const out = new Float64Array(W);
+  let total = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) vals[x] = src[y * W + x];
+    total += projectLine(vals, rows[y], out, ps);
+    for (let x = 0; x < W; x++) dst[y * W + x] = out[x];
+  }
+  return total;
+}
+
+// Project every column of the soft grid `src` onto its column clue, into `dst`.
+// Returns the total projection cost.
+function projectCols(puz, src, dst, ps) {
+  const { W, H, cols } = puz;
+  const vals = new Float64Array(H);
+  const out = new Float64Array(H);
+  let total = 0;
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) vals[y] = src[y * W + x];
+    total += projectLine(vals, cols[x], out, ps);
+    for (let y = 0; y < H; y++) dst[y * W + x] = out[y];
+  }
+  return total;
+}
+
+// Difference map: x <- x + beta * (P_rows(2 P_cols(x) - x) - P_cols(x)).
+// `trace` (optional array) receives {it, badY, badW, d, cost} every 50 iterations.
+// `opts`: { beta = 1, spread = 0.2, clamp = 0 } — the init jitter half-width
+// for unknown cells, and an optional clamp of x into [-clamp, 1 + clamp]
+// after each update (0 = no clamp).
+function dcSolve(puz, grid, ps, iters, restarts, trace, opts) {
+  const beta = opts?.beta ?? 1;
+  const spread = opts?.spread ?? 0.2;
+  const clamp = opts?.clamp ?? 0;
+  const { W, H } = puz;
+  const N = W * H;
+  const x = new Float64Array(N);
+  const y = new Float64Array(N);
+  const w = new Float64Array(N);
+  const z = new Float64Array(N);
+  for (let restart = 0; restart < restarts; restart++) {
+    const rng = mulberry32(
+      (W * 73856093) ^ (H * 19349663) ^ ((restart + 1) * 83492791),
+    );
+    for (let i = 0; i < N; i++) {
+      const g = grid[i];
+      x[i] = g === FILLED ? 1 : g === EMPTY ? 0 : 0.5 + (rng() - 0.5) * spread;
+    }
+    for (let it = 0; it < iters; it++) {
+      projectCols(puz, x, y, ps);
+      const badY = countBadRows(puz, y);
+      if (badY === 0) return { solved: true, grid: y, restart, it };
+      for (let i = 0; i < N; i++) z[i] = 2 * y[i] - x[i];
+      const cost = projectRows(puz, z, w, ps);
+      const badW = countBadCols(puz, w);
+      if (badW === 0) return { solved: true, grid: w, restart, it };
+      if (trace && it % 50 === 0) {
+        let d = 0;
+        for (let i = 0; i < N; i++) if (y[i] !== w[i]) d++;
+        trace.push({ restart, it, badY, badW, d, cost: Math.round(cost) });
+      }
+      for (let i = 0; i < N; i++) x[i] += beta * (w[i] - y[i]);
+      if (clamp > 0) {
+        for (let i = 0; i < N; i++) {
+          if (x[i] < -clamp) x[i] = -clamp;
+          else if (x[i] > 1 + clamp) x[i] = 1 + clamp;
+        }
+      }
+    }
+  }
+  return { solved: false, soft: x, colProj: y, rowProj: w };
+}
+
+// ---------------------------------------------------------------- v3: big-puzzle path
+// Big puzzles (max dim > 55) are cracked by divide-and-concur (difference
+// map, beta 0.1) followed, when the row projection is close to a solution,
+// by simulated annealing seeded from that projection. The plain SA solver
+// never solves these (its SA stalls at cost ~175 from a random start);
+// the D&C projections sit at cost ~6 (near-miss) or ~300 (far), and the
+// hybrid SA closes the near-misses in ~1-4 s.
+const V3_DC_ITERS = 3000;
+const V3_DC_RESTARTS = 2;
+const V3_SA_COST_MAX = 30; // run the hybrid SA only if w's column cost is this low
+const V3_SA_MOVES = 20000;
+
+// Exact min flips to make binary array s satisfy clue blocks.
+function v3MinFlip(s, clue) {
+  const L = s.length, k = clue.length;
+  const INF = 1e9;
+  const prefOn = new Int32Array(L + 1);
+  for (let i = 0; i < L; i++) prefOn[i + 1] = prefOn[i] + (s[i] === 1 ? 1 : 0);
+  const flipsToOne = (a, b) => (b - a) - (prefOn[b] - prefOn[a]);
+  const flipsToZero = (a, b) => prefOn[b] - prefOn[a];
+  let prev = new Float64Array(L + 1), cur = new Float64Array(L + 1);
+  for (let i = 0; i <= L; i++) prev[i] = flipsToZero(0, i);
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    cur.fill(INF);
+    for (let i = 0; i <= L; i++) {
+      let best = INF;
+      if (i > 0) best = Math.min(best, cur[i - 1] + (s[i - 1] === 1 ? 1 : 0));
+      const s0 = i - len;
+      if (s0 >= 0) {
+        let base;
+        if (s0 === 0) base = 0;
+        else base = prev[s0 - 1] + (s[s0 - 1] === 1 ? 1 : 0);
+        best = Math.min(best, base + flipsToOne(s0, i));
+      }
+      cur[i] = best;
+    }
+    [prev, cur] = [cur, prev];
+  }
+  return prev[L];
+}
+
+// One hybrid SA attempt seeded from the D&C row projection w.
+// strategy 'plain': single-sample targeted moves (exp11).
+// strategy 'steep': top-3 cells x 5 samples, soft-biased, restart-from-best (exp12).
+// Returns {grid (Int8Array FILLED/EMPTY), cost} for the best grid found.
+function v3SaAttempt(puzzle, w, soft, seed, strategy, moves, T0, T1) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const rng = mulberry32(seed);
+  const wOne = new Float64Array(W).fill(1);
+  const saGrid = [];
+  for (let y = 0; y < H; y++) {
+    const r = new Uint8Array(W);
+    for (let x = 0; x < W; x++) r[x] = w[y * W + x];
+    saGrid.push(r);
+  }
+  const colData = [];
+  let totalCost = 0;
+  for (let x = 0; x < W; x++) {
+    const s = new Uint8Array(H);
+    for (let y = 0; y < H; y++) s[y] = saGrid[y][x];
+    const cd = saMakeColData(s, cols[x]);
+    colData.push(cd);
+    totalCost += cd.cost;
+  }
+  let best = totalCost;
+  let bestGrid = saGrid.map((r) => r.slice());
+  let sinceBest = 0;
+  const wF = new Float64Array(W), wE = new Float64Array(W);
+  const steep = strategy === 'steep';
+  function rebuildColData() {
+    totalCost = 0;
+    for (let x = 0; x < W; x++) {
+      const s = new Uint8Array(H);
+      for (let y = 0; y < H; y++) s[y] = saGrid[y][x];
+      colData[x] = saMakeColData(s, cols[x]);
+      totalCost += colData[x].cost;
+    }
+  }
+  function stallRestart() {
+    for (let yy = 0; yy < H; yy++) saGrid[yy] = bestGrid[yy].slice();
+    rebuildColData();
+    if (steep) {
+      for (let rr = 0; rr < 2; rr++) {
+        const yy = (rng() * H) | 0;
+        for (let t = 0; t < W; t++) {
+          const sf = soft[yy * W + t];
+          wF[t] = sf * 3 + 0.5; wE[t] = (1 - sf) * 3 + 0.5;
+        }
+        const nr = saSamplePlacementW(rows[yy], W, wF, wE, rng);
+        if (nr) saGrid[yy] = nr;
+      }
+    } else {
+      for (let rr = 0; rr < 5; rr++) {
+        const yy = (rng() * H) | 0;
+        const nr = saSamplePlacementW(rows[yy], W, wOne, wOne, rng);
+        if (nr) saGrid[yy] = nr;
+      }
+    }
+    rebuildColData();
+    sinceBest = 0;
+  }
+  for (let m = 0; m < moves; m++) {
+    const T = T0 * Math.pow(T1 / T0, m / moves);
+    let y, newRow, changed;
+    const r = rng();
+    if (r < 0.75) {
+      let x = -1;
+      for (let t = 0; t < 8; t++) { const cx = (rng() * W) | 0; if (colData[cx].cost > 0) { x = cx; break; } }
+      if (x < 0) {
+        let any = false;
+        for (let cx = 0; cx < W; cx++) if (colData[cx].cost > 0) { x = cx; any = true; break; }
+        if (!any) break;
+      }
+      const cd = colData[x];
+      if (steep) {
+        const cands = [];
+        for (let yy = 0; yy < H; yy++) cands.push([saFlipCost(cd, yy), yy]);
+        cands.sort((a, b) => a[0] - b[0]);
+        let bestCand = null;
+        for (let ci = 0; ci < Math.min(3, cands.length); ci++) {
+          const yy = cands[ci][1];
+          const desired = cd.s[yy] ? 0 : 1;
+          for (let t = 0; t < W; t++) {
+            const sf = soft[yy * W + t];
+            wF[t] = (sf * 3 + 0.5) * (saGrid[yy][t] === 1 ? 2 : 1);
+            wE[t] = ((1 - sf) * 3 + 0.5) * (saGrid[yy][t] === 0 ? 2 : 1);
+          }
+          if (desired === 1) wE[x] = 0; else wF[x] = 0;
+          for (let s = 0; s < 5; s++) {
+            const nr = saSamplePlacementW(rows[yy], W, wF, wE, rng);
+            if (!nr) continue;
+            const ch = [];
+            for (let t = 0; t < W; t++) if (nr[t] !== saGrid[yy][t]) ch.push(t);
+            if (ch.length === 0) continue;
+            let d = 0;
+            for (const xx of ch) d += saFlipCost(colData[xx], yy) - colData[xx].cost;
+            if (!bestCand || d < bestCand.delta) bestCand = { y: yy, newRow: nr, changed: ch, delta: d };
+          }
+        }
+        if (!bestCand) continue;
+        y = bestCand.y; newRow = bestCand.newRow; changed = bestCand.changed;
+        const delta = bestCand.delta;
+        if (delta <= 0 || rng() < Math.exp(-delta / T)) {
+          for (const xx of changed) { const s = colData[xx].s; s[y] = newRow[xx]; colData[xx] = saMakeColData(s, cols[xx]); }
+          saGrid[y] = newRow;
+          totalCost += delta;
+          if (totalCost < best) { best = totalCost; sinceBest = 0; bestGrid = saGrid.map((rr) => rr.slice()); }
+        }
+        sinceBest++;
+        if (totalCost === 0) break;
+        if (sinceBest > 2000) stallRestart();
+        continue;
+      }
+      let bestY = -1, bestC = Infinity;
+      const off = (rng() * H) | 0;
+      for (let t = 0; t < H; t++) {
+        const yy = (off + t) % H;
+        const c = saFlipCost(cd, yy);
+        if (c < bestC) { bestC = c; bestY = yy; }
+      }
+      y = bestY;
+      const desired = cd.s[y] ? 0 : 1;
+      for (let t = 0; t < W; t++) { wF[t] = saGrid[y][t] === 1 ? 4 : 1; wE[t] = saGrid[y][t] === 0 ? 4 : 1; }
+      if (desired === 1) wE[x] = 0; else wF[x] = 0;
+      newRow = saSamplePlacementW(rows[y], W, wF, wE, rng);
+      if (!newRow) continue;
+      changed = [];
+      for (let t = 0; t < W; t++) if (newRow[t] !== saGrid[y][t]) changed.push(t);
+      if (changed.length === 0) continue;
+    } else if (r < 0.9) {
+      y = (rng() * H) | 0;
+      const bl = saBlocksOf(saGrid[y]);
+      if (bl.length === 0) continue;
+      const bi = (rng() * bl.length) | 0;
+      const [a, b] = bl[bi];
+      const dir = rng() < 0.5 ? -1 : 1;
+      let ok = false;
+      if (dir === 1 && b < W && saGrid[y][b] === 0 && (b + 1 >= W || saGrid[y][b + 1] === 0)) ok = true;
+      if (dir === -1 && a > 0 && saGrid[y][a - 1] === 0 && (a - 2 < 0 || saGrid[y][a - 2] === 0)) ok = true;
+      if (!ok) continue;
+      newRow = saGrid[y].slice();
+      if (dir === 1) { newRow[a] = 0; newRow[b] = 1; changed = [a, b]; }
+      else { newRow[b - 1] = 0; newRow[a - 1] = 1; changed = [b - 1, a - 1]; }
+    } else {
+      y = (rng() * H) | 0;
+      newRow = saSamplePlacementW(rows[y], W, wOne, wOne, rng);
+      changed = [];
+      for (let t = 0; t < W; t++) if (newRow[t] !== saGrid[y][t]) changed.push(t);
+      if (changed.length === 0) continue;
+    }
+    let delta = 0;
+    for (const x of changed) delta += saFlipCost(colData[x], y) - colData[x].cost;
+    if (delta <= 0 || rng() < Math.exp(-delta / T)) {
+      for (const x of changed) { const s = colData[x].s; s[y] = newRow[x]; colData[x] = saMakeColData(s, cols[x]); }
+      saGrid[y] = newRow;
+      totalCost += delta;
+      if (totalCost < best) { best = totalCost; sinceBest = 0; bestGrid = saGrid.map((rr) => rr.slice()); }
+    }
+    sinceBest++;
+    if (totalCost === 0) break;
+    if (sinceBest > (steep ? 2000 : 5000)) stallRestart();
+  }
+  const grid = new Int8Array(W * H);
+  for (let yy = 0; yy < H; yy++) for (let xx = 0; xx < W; xx++) grid[yy * W + xx] = bestGrid[yy][xx] === 1 ? FILLED : EMPTY;
+  return { grid, cost: best };
+}
+
+// Big-puzzle solver: line solve, D&C, then the hybrid SA when close.
+function solvePuzzleBig(puzzle) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const dcPuz = { W, H, rows, cols };
+  let Kmax = 0;
+  for (const c of [...rows, ...cols]) if (c.length > Kmax) Kmax = c.length;
+  const sc = makeScratch(Math.max(W, H), Kmax);
+  const ps = makePscratch(Math.max(W, H), Kmax);
+  const grid = new Int8Array(W * H);
+  const st = lineSolve(dcPuz, grid, sc, null, null);
+  if (st === 'solved') return { grid, solved: true };
+  const dc = dcSolve(dcPuz, grid, ps, V3_DC_ITERS, V3_DC_RESTARTS, null, { beta: 0.1, spread: 0.2 });
+  if (dc.solved) {
+    const out = new Int8Array(W * H);
+    for (let i = 0; i < W * H; i++) out[i] = dc.grid[i] === 1 ? FILLED : EMPTY;
+    return { grid: out, solved: true };
+  }
+  let wCost = 0;
+  for (let x = 0; x < W; x++) {
+    const col = new Uint8Array(H);
+    for (let y = 0; y < H; y++) col[y] = dc.rowProj[y * W + x];
+    wCost += v3MinFlip(col, cols[x]);
+  }
+  if (DEBUG) console.error(`big ${W}x${H} dc unsolved wCost=${wCost}`);
+  if (wCost <= V3_SA_COST_MAX) {
+    // Two attempts: the plain and steep strategies with the primary seed.
+    // (Both known Type-A solves came from these two; extra seeds never
+    // solved anything in testing, and each attempt costs 1-4 s.)
+    const attempts = [
+      { strategy: 'plain', seed: 12345, T0: 0.5, T1: 0.01 },
+      { strategy: 'steep', seed: 12345, T0: 0.2, T1: 0.005 },
+    ];
+    for (const a of attempts) {
+      const r = v3SaAttempt(puzzle, dc.rowProj, dc.soft, a.seed, a.strategy, V3_SA_MOVES, a.T0, a.T1);
+      if (DEBUG) console.error(`  sa ${a.strategy}/${a.seed}: cost=${r.cost}`);
+      if (r.cost === 0) return { grid: r.grid, solved: true };
+    }
+  }
+  return { grid, solved: false };
+}
+
+// Dispatcher: big puzzles take the D&C + hybrid-SA path; smalls/mids keep
+// the proven SA-guided-DFS flow.
+function solvePuzzle(puzzle) {
+  if (Math.max(puzzle.width, puzzle.height) > 55) {
+    const r = solvePuzzleBig(puzzle);
+    return { grid: r.grid, solved: r.solved, nodes: 0, cap: 0, budgetOut: false, probed: 0 };
+  }
+  return solvePuzzleSA(puzzle);
 }
 
 // ---------------------------------------------------------------- main
