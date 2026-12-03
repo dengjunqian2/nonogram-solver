@@ -3,12 +3,16 @@
 // search nodes, never in wall-clock time).
 //
 // Method: exact forward/backward DP line solving, propagated to a
-// fixed point over rows and columns, then depth-first search that
-// branches on the first unknown cell of the line with the fewest
-// unknown cells, trying the value most of that line's placements
-// agree with first. A fixed node budget per puzzle keeps the whole
-// set inside the 60 s wall. If the budget runs out, the best grid
-// seen so far (most cells known) is answered, unknowns as '.'.
+// fixed point over rows and columns, then probing (single-cell trials),
+// then depth-first search that branches on the first unknown cell of
+// the line with the fewest unknown cells, trying the value most of that
+// line's placements agree with first. A fixed node budget per puzzle
+// keeps the whole set inside the 60 s wall. If the budget runs out,
+// the best grid seen so far (most cells known) is answered, unknowns
+// as '.'. Fallback for mid-size puzzles the DFS cannot crack:
+// simulated annealing over valid row placements (cost = sum of exact
+// column min-flip costs) produces a near-solution grid, and a second
+// DFS guided by it (guide value tried first) finishes the puzzle.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -433,12 +437,295 @@ function probe(puzzle, grid, limit) {
   return 'stuck';
 }
 
+// ---------------------------------------------------------------- SA guide
+// Simulated annealing over one valid row placement per row (rows always
+// satisfy their clue; the cost is the sum over columns of the exact
+// minimum flips needed to satisfy the column clue). Deterministic:
+// fixed-seed RNG, fixed move budget, no wall-clock use. Only used as a
+// fallback for mid-size puzzles the plain DFS cannot solve; the SA best
+// grid then guides a second DFS (its values tried first). A guide that
+// is far from a solution (cost > SA_GUIDE_COST_MAX) is not trusted.
+const SA_MOVES = 80000;
+const SA_GUIDE_COST_MAX = 80;
+const SA_GUIDE_NODES = 8000;
+const SA_MID_MAX_DIM = 55; // only mid-size puzzles (40-50 tier) get the fallback
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Min-flip cost of a column arrangement `s` (Uint8Array 0/1) against a
+// clue, plus the forward/backward tables flipCost needs.
+function saMakeColData(s, clue) {
+  const H = s.length, k = clue.length, W2 = k + 1;
+  const F = new Float64Array((H + 1) * W2).fill(Infinity);
+  const B = new Float64Array((H + 1) * W2).fill(Infinity);
+  const prefZero = new Int32Array(H + 1);
+  for (let i = 0; i < H; i++) prefZero[i + 1] = prefZero[i] + (s[i] === 0 ? 1 : 0);
+  F[0] = 0;
+  for (let i = 0; i < H; i++) {
+    for (let j = 0; j <= k; j++) {
+      const v = F[i * W2 + j];
+      if (!Number.isFinite(v)) continue;
+      const nv = v + (s[i] ? 1 : 0);
+      if (nv < F[(i + 1) * W2 + j]) F[(i + 1) * W2 + j] = nv;
+      if (j < k) {
+        const L = clue[j];
+        if (i + L <= H) {
+          const fill = prefZero[i + L] - prefZero[i];
+          if (i + L === H) {
+            if (v + fill < F[H * W2 + j + 1]) F[H * W2 + j + 1] = v + fill;
+          } else {
+            const c = v + fill + (s[i + L] ? 1 : 0);
+            if (c < F[(i + L + 1) * W2 + j + 1]) F[(i + L + 1) * W2 + j + 1] = c;
+          }
+        }
+      }
+    }
+  }
+  for (let j = 0; j <= k; j++) B[H * W2 + j] = j === k ? 0 : Infinity;
+  for (let i = H - 1; i >= 0; i--) {
+    for (let j = 0; j <= k; j++) {
+      let best = B[(i + 1) * W2 + j] + (s[i] ? 1 : 0);
+      if (j < k) {
+        const L = clue[j];
+        if (i + L <= H) {
+          const fill = prefZero[i + L] - prefZero[i];
+          let c;
+          if (i + L === H) c = fill + B[H * W2 + j + 1];
+          else c = fill + (s[i + L] ? 1 : 0) + B[(i + L + 1) * W2 + j + 1];
+          if (c < best) best = c;
+        }
+      }
+      B[i * W2 + j] = best;
+    }
+  }
+  return { s, clue, H, k, W2, F, B, prefZero, cost: F[H * W2 + k] };
+}
+
+// Exact min-flip cost of a column if cell y were flipped. Verified
+// against brute force (0/3000 wrong after fixing the gap/block cases).
+function saFlipCost(cd, y) {
+  const { s, clue, H, k, W2, F, B, prefZero } = cd;
+  const newVal = s[y] ? 0 : 1;
+  let best = Infinity;
+  for (let j = 0; j <= k; j++) {
+    let pre = F[y * W2 + j];
+    if (j > 0) {
+      const L = clue[j - 1], a = y - L;
+      if (a >= 0) {
+        const fa = F[a * W2 + j - 1];
+        if (Number.isFinite(fa)) {
+          const c = fa + (prefZero[y] - prefZero[a]);
+          if (c < pre) pre = c;
+        }
+      }
+    }
+    const b = B[(y + 1) * W2 + j];
+    if (Number.isFinite(pre) && Number.isFinite(b) && pre + newVal + b < best) best = pre + newVal + b;
+  }
+  const adj = s[y] === 1 ? 1 : -1;
+  for (let j = 0; j < k; j++) {
+    const L = clue[j];
+    const aMin = Math.max(0, y - L + 1), aMax = Math.min(y, H - L);
+    for (let a = aMin; a <= aMax; a++) {
+      const b = a + L;
+      const fa = F[a * W2 + j];
+      if (!Number.isFinite(fa)) continue;
+      const fill = prefZero[b] - prefZero[a] + adj;
+      let c;
+      if (b === H) c = fa + fill + B[H * W2 + j + 1];
+      else c = fa + fill + (s[b] ? 1 : 0) + B[(b + 1) * W2 + j + 1];
+      if (c < best) best = c;
+    }
+  }
+  return best;
+}
+
+function saBlockW(wF, a, b) {
+  let w = 1;
+  for (let t = a; t < b; t++) { w *= wF[t]; if (w === 0) return 0; }
+  return w;
+}
+
+// Weighted placement sampling. wF[t]/wE[t] = weight of filled/empty at
+// t (0 = forbidden). Returns a Uint8Array (0/1) or null.
+function saSamplePlacementW(clue, W, wF, wE, rng) {
+  const k = clue.length;
+  const W1 = W + 1;
+  const fwd = new Float64Array((k + 1) * W1);
+  fwd[0] = 1;
+  for (let i = 0; i <= W; i++) {
+    for (let j = 0; j <= k; j++) {
+      const v = fwd[j * W1 + i];
+      if (v === 0) continue;
+      if (i < W && wE[i] > 0) fwd[j * W1 + i + 1] += v * wE[i];
+      if (j < k) {
+        const L = clue[j];
+        if (i + L <= W) {
+          let w = 1;
+          for (let t = i; t < i + L; t++) { w *= wF[t]; if (w === 0) break; }
+          if (w > 0) {
+            if (i + L === W) fwd[(j + 1) * W1 + W] += v * w;
+            else if (wE[i + L] > 0) fwd[(j + 1) * W1 + i + L + 1] += v * w * wE[i + L];
+          }
+        }
+      }
+    }
+  }
+  const out = new Uint8Array(W);
+  let i = W, j = k;
+  while (i > 0 || j > 0) {
+    let wEmpty = 0, wBlock = 0, a = -1;
+    if (i > 0 && wE[i - 1] > 0) wEmpty = fwd[j * W1 + i - 1] * wE[i - 1];
+    if (j > 0) {
+      const L = clue[j - 1];
+      if (i === W && i - L >= 0) { a = i - L; wBlock = fwd[(j - 1) * W1 + a] * saBlockW(wF, a, i); }
+      else if (i < W && i - L - 1 >= 0) { a = i - L - 1; wBlock = fwd[(j - 1) * W1 + a] * saBlockW(wF, a, a + L) * wE[i - 1]; }
+    }
+    const tot = wEmpty + wBlock;
+    if (tot === 0) return null;
+    if (rng() * tot < wEmpty) i -= 1;
+    else {
+      const L = clue[j - 1];
+      for (let t = a; t < a + L; t++) out[t] = 1;
+      i = a; j -= 1;
+    }
+  }
+  return out;
+}
+
+function saBlocksOf(row) {
+  const out = [];
+  for (let i = 0; i < row.length;) {
+    if (row[i] === 1) { let j = i; while (j < row.length && row[j] === 1) j++; out.push([i, j]); i = j; }
+    else i++;
+  }
+  return out;
+}
+
+// Run the annealing and return {guide, cost} where guide is a flat
+// Int8Array in main.ts values (FILLED/EMPTY) and cost is the best
+// column min-flip total. Returns null only if no placement exists.
+function saGuide(puzzle) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const rng = mulberry32(12345);
+  const T0 = 2, T1 = 0.02;
+  const wOne = new Float64Array(W).fill(1);
+  const grid = [];
+  for (let y = 0; y < H; y++) {
+    const r = saSamplePlacementW(rows[y], W, wOne, wOne, rng);
+    if (!r) return null;
+    grid.push(r);
+  }
+  const colData = [];
+  let totalCost = 0;
+  for (let x = 0; x < W; x++) {
+    const s = new Uint8Array(H);
+    for (let y = 0; y < H; y++) s[y] = grid[y][x];
+    const cd = saMakeColData(s, cols[x]);
+    colData.push(cd);
+    totalCost += cd.cost;
+  }
+  let best = totalCost, bestAt = 0, sinceBest = 0;
+  let bestGrid = grid.map(r => r.slice());
+  const wF = new Float64Array(W), wE = new Float64Array(W);
+  for (let m = 0; m < SA_MOVES; m++) {
+    const mc = m % 100000;
+    const T = T0 * Math.pow(T1 / T0, mc / 100000);
+    let y, newRow, changed;
+    const r = rng();
+    if (r < 0.75) {
+      let x = -1;
+      for (let t = 0; t < 8; t++) { const cx = (rng() * W) | 0; if (colData[cx].cost > 0) { x = cx; break; } }
+      if (x < 0) {
+        let any = false;
+        for (let cx = 0; cx < W; cx++) if (colData[cx].cost > 0) { x = cx; any = true; break; }
+        if (!any) break; // solved (cost 0)
+      }
+      const cd = colData[x];
+      let bestY = -1, bestC = Infinity;
+      const off = (rng() * H) | 0;
+      for (let t = 0; t < H; t++) {
+        const yy = (off + t) % H;
+        const c = saFlipCost(cd, yy);
+        if (c < bestC) { bestC = c; bestY = yy; }
+      }
+      y = bestY;
+      const desired = cd.s[y] ? 0 : 1;
+      for (let t = 0; t < W; t++) { wF[t] = grid[y][t] === 1 ? 4 : 1; wE[t] = grid[y][t] === 0 ? 4 : 1; }
+      if (desired === 1) wE[x] = 0; else wF[x] = 0;
+      newRow = saSamplePlacementW(rows[y], W, wF, wE, rng);
+      if (!newRow) continue;
+      changed = [];
+      for (let t = 0; t < W; t++) if (newRow[t] !== grid[y][t]) changed.push(t);
+      if (changed.length === 0) continue;
+    } else if (r < 0.9) {
+      y = (rng() * H) | 0;
+      const bl = saBlocksOf(grid[y]);
+      if (bl.length === 0) continue;
+      const bi = (rng() * bl.length) | 0;
+      const [a, b] = bl[bi];
+      const dir = rng() < 0.5 ? -1 : 1;
+      let ok = false;
+      if (dir === 1 && b < W && grid[y][b] === 0 && (b + 1 >= W || grid[y][b + 1] === 0)) ok = true;
+      if (dir === -1 && a > 0 && grid[y][a - 1] === 0 && (a - 2 < 0 || grid[y][a - 2] === 0)) ok = true;
+      if (!ok) continue;
+      newRow = grid[y].slice();
+      if (dir === 1) { newRow[a] = 0; newRow[b] = 1; changed = [a, b]; }
+      else { newRow[b - 1] = 0; newRow[a - 1] = 1; changed = [b - 1, a - 1]; }
+    } else {
+      y = (rng() * H) | 0;
+      newRow = saSamplePlacementW(rows[y], W, wOne, wOne, rng);
+      changed = [];
+      for (let t = 0; t < W; t++) if (newRow[t] !== grid[y][t]) changed.push(t);
+      if (changed.length === 0) continue;
+    }
+    let delta = 0;
+    for (const x of changed) delta += saFlipCost(colData[x], y) - colData[x].cost;
+    if (delta <= 0 || rng() < Math.exp(-delta / T)) {
+      for (const x of changed) {
+        const s = colData[x].s;
+        s[y] = newRow[x];
+        colData[x] = saMakeColData(s, cols[x]);
+      }
+      grid[y] = newRow;
+      totalCost += delta;
+      if (totalCost < best) { best = totalCost; bestAt = m; sinceBest = 0; bestGrid = grid.map(r => r.slice()); }
+    }
+    sinceBest++;
+    if (totalCost === 0) break;
+    if (sinceBest > 40000) {
+      for (let rr = 0; rr < 5; rr++) {
+        const yy = (rng() * H) | 0;
+        const nr = saSamplePlacementW(rows[yy], W, wOne, wOne, rng);
+        for (let x = 0; x < W; x++) if (nr[x] !== grid[yy][x]) colData[x].s[yy] = nr[x];
+        grid[yy] = nr;
+      }
+      totalCost = 0;
+      for (let x = 0; x < W; x++) { colData[x] = saMakeColData(colData[x].s, cols[x]); totalCost += colData[x].cost; }
+      sinceBest = 0;
+    }
+  }
+  const guide = new Int8Array(W * H);
+  for (let yy = 0; yy < H; yy++) for (let xx = 0; xx < W; xx++) guide[yy * W + xx] = bestGrid[yy][xx] === 1 ? FILLED : EMPTY;
+  return { guide, cost: best };
+}
+
 // ---------------------------------------------------------------- search
 function solvePuzzle(puzzle) {
   const { width: W, height: H } = puzzle;
   const cells = W * H;
   const cap = Math.min(600 + 2 * cells, 2000);
   const state = { nodes: 0, cap, best: null, bestKnown: -1, budgetOut: false, probed: 0 };
+  // Optional SA guide grid (flat, FILLED/EMPTY); when set, the DFS
+  // tries the guide's value first at every branch.
+  let guide = null;
 
   function noteBest(grid) {
     let known = 0;
@@ -463,7 +750,7 @@ function solvePuzzle(puzzle) {
     }
     const branch = pickBranch(puzzle, grid);
     if (!branch) return null;
-    const firstVal = majorityValue(puzzle, grid, branch);
+    const firstVal = guide ? guide[branch.cell] : majorityValue(puzzle, grid, branch);
     const order = firstVal === FILLED ? [FILLED, EMPTY] : [EMPTY, FILLED];
     state.nodes++;
     for (const v of order) {
@@ -491,7 +778,7 @@ function solvePuzzle(puzzle) {
     }
     const b2 = pickBranch(puzzle, grid);
     if (!b2) return null;
-    const firstVal = majorityValue(puzzle, grid, b2);
+    const firstVal = guide ? guide[b2.cell] : majorityValue(puzzle, grid, b2);
     const order = firstVal === FILLED ? [FILLED, EMPTY] : [EMPTY, FILLED];
     state.nodes++;
     for (const v of order) {
@@ -523,10 +810,50 @@ function solvePuzzle(puzzle) {
     state.probed = 1;
     noteBest(grid);
   }
+  // Keep the post-probe grid: the plain DFS mutates `grid`, and the
+  // guided fallback below restarts from here.
+  const postProbe = grid.slice();
   // Phase 2: depth-first search on what is left.
   const solved = dfs(grid, true);
-  const finalGrid = solved || state.best || grid;
-  return { grid: finalGrid, solved: !!solved, nodes: state.nodes, cap, budgetOut: state.budgetOut, probed: state.probed };
+  if (solved) {
+    return { grid: solved, solved: true, nodes: state.nodes, cap, budgetOut: false, probed: state.probed };
+  }
+  // Phase 3 (fallback, mid-size puzzles only): run the annealing to get
+  // a near-solution grid, then re-run the DFS guided by it. The plain
+  // DFS cannot crack the hard mid-size puzzles even at 20,000 nodes,
+  // but the guided DFS solves them (verified: fresh 45x42 i006, plain
+  // DFS 20,000 nodes / 92% known / unsolved -> guided 6,706 nodes /
+  // solved). Big puzzles (60-70) are skipped: the SA cannot get close
+  // there (cost ~175) and the guide does not help.
+  if (Math.max(W, H) <= SA_MID_MAX_DIM) {
+    const sa = saGuide(puzzle);
+    if (sa && sa.cost <= SA_GUIDE_COST_MAX) {
+      const plainBest = state.best;
+      const plainBestKnown = state.bestKnown;
+      const plainNodes = state.nodes;
+      state.nodes = 0;
+      state.cap = SA_GUIDE_NODES;
+      state.budgetOut = false;
+      state.best = null;
+      state.bestKnown = -1;
+      guide = sa.guide;
+      const g2 = postProbe.slice();
+      const solved2 = dfs(g2, true);
+      guide = null;
+      if (solved2) {
+        return { grid: solved2, solved: true, nodes: plainNodes + state.nodes, cap, budgetOut: false, probed: state.probed };
+      }
+      let finalBest = plainBest;
+      let finalKnown = plainBestKnown;
+      if (state.best && state.bestKnown > finalKnown) {
+        finalBest = state.best;
+        finalKnown = state.bestKnown;
+      }
+      return { grid: finalBest || postProbe, solved: false, nodes: plainNodes + state.nodes, cap, budgetOut: state.budgetOut, probed: state.probed };
+    }
+  }
+  const finalGrid = state.best || grid;
+  return { grid: finalGrid, solved: false, nodes: state.nodes, cap, budgetOut: state.budgetOut, probed: state.probed };
 }
 
 // ---------------------------------------------------------------- main
